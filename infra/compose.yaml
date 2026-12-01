@@ -1,0 +1,116 @@
+name: flowpilot
+
+services:
+  postgres:
+    image: postgres:16.16-bookworm
+    environment:
+      POSTGRES_USER: flowpilot_bootstrap
+      POSTGRES_PASSWORD: local-bootstrap-only
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-flowpilot.sql:ro
+    networks: [flowpilot]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - PGPASSWORD=local-app-only psql -w -h 127.0.0.1 -U flowpilot_app -d flowpilot -Atqc 'SELECT 1'
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  temporal-schema:
+    image: temporalio/admin-tools:1.32.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SQL_PASSWORD: local-temporal-only
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for store in temporal visibility; do
+          database=temporal
+          if [ "$$store" = visibility ]; then database=temporal_visibility; fi
+          set -- --plugin postgres12 --ep postgres -p 5432 -u flowpilot_temporal --db "$$database"
+          temporal-sql-tool "$$@" setup-schema -v 0.0
+          temporal-sql-tool "$$@" update-schema -d "/etc/temporal/schema/postgresql/v12/$$store/versioned"
+        done
+    networks: [flowpilot]
+
+  temporal:
+    image: temporalio/server:1.32.2
+    depends_on:
+      temporal-schema:
+        condition: service_completed_successfully
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+      POSTGRES_SEEDS: postgres
+      POSTGRES_USER: flowpilot_temporal
+      POSTGRES_PWD: local-temporal-only
+      BIND_ON_IP: 0.0.0.0
+      DYNAMIC_CONFIG_FILE_PATH: /etc/temporal/flowpilot-dynamic.yaml
+    ports:
+      - "127.0.0.1:7233:7233"
+    volumes:
+      - ./temporal/dynamic.yaml:/etc/temporal/flowpilot-dynamic.yaml:ro
+    networks: [flowpilot]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  temporal-namespace:
+    image: temporalio/admin-tools:1.32.2
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $$(seq 1 20); do
+          if timeout 4 temporal operator cluster health; then
+            if timeout 4 temporal operator namespace describe --namespace default ||
+               timeout 4 temporal operator namespace create --namespace default --retention 168h; then
+              timeout 4 temporal operator namespace describe --namespace default
+              exit 0
+            fi
+          fi
+          sleep 2
+        done
+        exit 1
+    networks: [flowpilot]
+
+  temporal-ui:
+    image: temporalio/ui:2.58.1
+    depends_on:
+      temporal-namespace:
+        condition: service_completed_successfully
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    ports:
+      - "127.0.0.1:8233:8080"
+    networks: [flowpilot]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+networks:
+  flowpilot:
+    driver: bridge
+
+volumes:
+  postgres-data:
