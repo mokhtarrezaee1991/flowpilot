@@ -23,6 +23,9 @@ Use the `FLOWPILOT_` variables below. The application reads process environment 
 | `DB_PASSWORD` | `local-app-only` |
 | `DB_CONNECT_TIMEOUT` | 3 seconds, integer from 2 through 60. Also bounds pool checkout. |
 | `DB_HEALTH_TIMEOUT` | 2 seconds, greater than 0 and at most 60 |
+| `INTAKE_BODY_TIMEOUT` | 5 seconds total for body receipt, greater than 0 and at most 60 |
+| `INTAKE_LOCK_TIMEOUT_MS` | 1,000 ms per PostgreSQL lock wait, integer from 1 through 60,000 |
+| `INTAKE_STATEMENT_TIMEOUT_MS` | 3,000 ms per PostgreSQL statement, integer from 1 through 60,000 |
 | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_TASK_QUEUE` | `127.0.0.1:7233`, `default`, `flowpilot` |
 | `TEMPORAL_CONNECT_TIMEOUT`, `TEMPORAL_HEALTH_TIMEOUT` | 3 and 2 seconds respectively, each greater than 0 and at most 60 |
 
@@ -102,4 +105,77 @@ To repeat the local outage check, leave the API running. In another PowerShell w
 
 This foundation is for local development. The [infrastructure instructions](../infra/README.md) describe Temporal's lack of authentication and TLS, the loopback port mappings, and Docker Engine's port-isolation caveat. The PostgreSQL transport and Windows signal-delivery limits above still apply.
 
-Before starting Phase 5, use the verified Windows environment and confirm the offline suite, Compose health, live suite, and replay pass. Keep the application database separate from Temporal storage. The next implementation step is to define the application schema and migration boundary for incident intake, deduplication, and durable Workflow start requests.
+For Phase 5 development, use the verified Windows environment and confirm the offline suite, Compose health, live suite, and replay pass. Keep the application database separate from Temporal storage.
+
+## Application persistence and migrations
+
+The initial revision, `0001_intake_foundation`, uses the `flowpilot_app` role in the `flowpilot` database and targets `public`. Temporal's history and visibility databases remain separate. The API and Worker startup commands do not run migrations. The synchronous SQLAlchemy models share one metadata registry and are separate from API schemas. The caller owns transaction boundaries.
+
+| Table | Responsibility and relationships |
+| --- | --- |
+| `monitoring_events` | Stores the accepted alert, occurrence and receipt timestamps, and a 64-character lowercase SHA-256 fingerprint. The unique `(run_id, source_id, event_id)` key arbitrates concurrent deliveries. Checks require nonblank identities and content and the supported application-unavailable kind. |
+| `incidents` | Holds one incident per accepted event through a unique foreign key. Its unique Temporal Workflow ID is generated from the incident UUID. Its business status is `OPEN`, `FOLLOW_UP`, or `RECOVERED`, with a reason and positive revision. |
+| `outbox_messages` | References the incident and allows one `START_INCIDENT_WORKFLOW` request per incident. States are `PENDING`, `DELIVERED`, and `FAILED`. Checks enforce a nonnegative attempt count, a delivery timestamp only for delivered rows, and an error code for failed rows. A partial index on `(available_at, id)` supports pending selection. |
+| `business_audit_events` | Records accepted, conflicting, or rejected intake with object-shaped JSONB details. Accepted and conflicting records link to an incident. An invalid alert can be audited without an incident. A reason is required for conflict or rejection. An index on `(incident_id, recorded_at, id)` supports incident history. |
+
+Primary keys are application-assigned UUIDs, generated on ORM insert when omitted. Foreign keys prohibit deleting referenced rows. Timestamps use PostgreSQL `timestamptz` and connections use UTC. Receipt, creation, and audit timestamps default to the database transaction timestamp. Updating incident timestamps and revisions is the future caller's responsibility.
+
+Intake creates the event, incident, start request, and accepted audit row in one transaction. PostgreSQL's unique constraint resolves competing inserts. A separate read in the same READ COMMITTED transaction sees the winning row and its incident. A matching fingerprint returns the original correlation. A mismatch commits a conflict audit row and preserves the accepted event. The outbox holds a durable request, while Temporal owns execution state and history. Relay retry and reconciliation behavior and audit retention and immutability rules are deferred.
+
+From the repository root in PowerShell, with PostgreSQL running, check the database target before applying migrations. Alembic reads the same typed settings as the backend and checks the connected database, role, and schema. Migration commands use a live connection. Run them one at a time.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -m alembic -c backend/alembic.ini current
+.\.venv\Scripts\python.exe -I -B -m alembic -c backend/alembic.ini upgrade head
+.\.venv\Scripts\python.exe -I -B -m alembic -c backend/alembic.ini check
+```
+
+The downgrade drops the four application tables. Exercise downgrade and re-upgrade with the isolated integration test, which creates and cleans up a randomly named schema using the application role. It leaves local `public` data untouched. The migration tests also check repeat upgrades, metadata drift, database constraints, concurrent deduplication, and transaction rollback.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -m pytest -q backend/integration/test_persistence_migrations.py
+```
+
+## Monitoring event intake
+
+`POST /v1/monitoring-events` accepts a UTF-8 JSON object up to 8,192 bytes with these seven required fields:
+
+- `runId`, `sourceId`, `eventId`, and `assetId` are case-sensitive identifiers of up to 128 ASCII characters. They start with an alphanumeric character and may also contain periods, underscores, and hyphens. The registered synthetic source is `monitor-sim`, and the simulated application server is `app-01`.
+- `kind` is `APPLICATION_UNAVAILABLE`. `symptom` is nonblank Unicode text of up to 512 characters with no control characters or unpaired surrogates.
+- `occurredAt` uses `YYYY-MM-DDTHH:MM:SS[.ffffff]` with `Z` or an explicit numeric offset. It allows up to six fractional digits and is normalized to UTC. The unknown offset `-00:00` is rejected. PostgreSQL supplies receipt time.
+
+An example request is:
+
+```json
+{"runId":"manual-01","sourceId":"monitor-sim","eventId":"alert-01","assetId":"app-01","kind":"APPLICATION_UNAVAILABLE","occurredAt":"2026-12-09T12:00:00+02:00","symptom":"Service unavailable"}
+```
+
+Fingerprint version 1 hashes the UTF-8 encoding of the ASCII prefix `flowpilot.monitoring-event.v1` plus a newline and the normalized object serialized as compact JSON. Object keys are the seven wire field names sorted lexicographically, separators have no spaces, and Unicode is emitted directly. Normalize the symptom to NFC and preserve its whitespace and case. Render the occurrence timestamp in UTC with six fractional digits and uppercase `Z`. The seven values are strings. Nulls, missing fields, unknown fields, duplicate object keys, numeric timestamps, numeric coercion, and nonstandard JSON numeric constants are rejected. Receipt time, headers, and all other transport metadata are excluded. Freeze this version for repeated event comparisons. A new canonicalization version needs an explicit compatibility plan for stored fingerprints.
+
+HTTP `201` returns the new identifiers, and HTTP `200` returns the same identifiers with `"outcome":"duplicate"` for an identical delivery. A successful response has this shape:
+
+```json
+{"outcome":"accepted","incidentId":"9fb10ea0-ae72-4814-862c-086280a9ce2b","workflowId":"flowpilot-incident-9fb10ea0-ae72-4814-862c-086280a9ce2b"}
+```
+
+HTTP `409` returns `{"error":{"code":"event_identity_conflict","message":"Event identity was already used with different content"}}`. HTTP `422` returns a sanitized error for invalid deliveries. Rejection creates only an audit record with a bounded reason and, where available, known contract field names. Identical replay adds no rows. Conflict records a reason linked to the existing incident. Raw malformed payloads and conflicting values are excluded from audit details. A successful response confirms persisted intake and a durable start request, and Workflow dispatch belongs to the future relay.
+
+Five seconds gives a local sender time to deliver the small JSON body while bounding incomplete uploads. The deadline covers the entire stream and an oversized body still stops at the 8,192-byte limit. A timed-out body is audited and returns `408 body_timeout` when the connection can carry a response. A peer disconnect is audited as `client_disconnected`, with a sanitized `400` if a response can be delivered.
+
+The one-second lock limit allows short concurrent insert waits. The three-second statement limit leaves room for local database work while bounding each statement. Intake sets both limits transaction-locally, including for rejection audits. PostgreSQL lock and statement cancellations roll back the transaction and return `503 intake_db_timeout`. Clients can retry with the same event identity. Pool checkout, connection setup, and transport stalls have separate behavior. These limits do not guarantee an end-to-end deadline or bounded process exit.
+
+The current endpoint is a localhost simulation. Source registration validates the supplied source ID. It does not authenticate the caller. Use synthetic data only. Transport disconnects can prevent receipt of a complete delivery. Audited rejection requires the application database to be available.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -m pytest -q backend/tests/test_monitoring_intake.py
+.\.venv\Scripts\python.exe -I -B -m pytest -q backend/integration/test_monitoring_intake_postgres.py
+```
+
+### Phase 5.3 relay decisions
+
+- Choose how relay instances claim rows concurrently, and define claim expiration and fencing so an expired owner cannot update a newer claim.
+- Keep the persisted incident Workflow ID stable across attempts. Select Temporal's open-execution conflict policy and closed-execution ID reuse policy explicitly.
+- Define how to reconcile a lost or ambiguous start response against the expected Workflow. Decide whether the relay needs to persist the Temporal run ID as evidence.
+- Set an automatic retry horizon that stays within the configured Temporal history retention. Define terminal failure, alerting, and manual reconciliation when the retry horizon expires or the start outcome remains ambiguous.
+
+These are relay design decisions. This phase keeps the applied schema unchanged.

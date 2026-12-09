@@ -26,6 +26,8 @@ docker compose -f infra/compose.yaml ps -a
 
 PostgreSQL readiness checks an authenticated query to the application database. Temporal's container checks the gRPC listener. The namespace setup checks gRPC health and describes the namespace before the UI starts. The UI health check requests its HTTP page. Both setup containers should show `Exited (0)`. The host tests verify PostgreSQL role scope, Temporal's namespace and SQL visibility, and UI HTTP. Running Pytest without a path selects the offline backend tests.
 
+The [namespace setup script](temporal/setup-namespace.sh) succeeds when a lookup confirms the namespace. If creation is needed, it confirms the namespace after creation. Failed commands stay inside the bounded retry loop, with an attempt diagnostic and a nonzero exit if confirmation never succeeds.
+
 To stop the project and retain its data, run `docker compose -f infra/compose.yaml stop`. Use the same `up -d --wait --wait-timeout 240` command to resume. Keep the named volume when taking down or recreating containers.
 
 ## Troubleshooting and security

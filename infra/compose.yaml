@@ -75,20 +75,9 @@ services:
         condition: service_healthy
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        for attempt in $$(seq 1 20); do
-          if timeout 4 temporal operator cluster health; then
-            if timeout 4 temporal operator namespace describe --namespace default ||
-               timeout 4 temporal operator namespace create --namespace default --retention 168h; then
-              timeout 4 temporal operator namespace describe --namespace default
-              exit 0
-            fi
-          fi
-          sleep 2
-        done
-        exit 1
+    entrypoint: ["/bin/sh", "/flowpilot/setup-namespace.sh"]
+    volumes:
+      - ./temporal/setup-namespace.sh:/flowpilot/setup-namespace.sh:ro
     networks: [flowpilot]
 
   temporal-ui:

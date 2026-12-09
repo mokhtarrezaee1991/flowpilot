@@ -13,19 +13,26 @@ from flowpilot.settings import Settings
 logger = logging.getLogger(__name__)
 
 
+def application_database_url(settings: Settings) -> URL:
+    return URL.create(
+        "postgresql+psycopg",
+        username=settings.db_user,
+        password=settings.db_password.get_secret_value(),
+        host=settings.db_host,
+        port=settings.db_port,
+        database=settings.db_name,
+    )
+
+
 class Database:
     def __init__(self, settings: Settings) -> None:
-        url = URL.create(
-            "postgresql+psycopg",
-            username=settings.db_user,
-            password=settings.db_password.get_secret_value(),
-            host=settings.db_host,
-            port=settings.db_port,
-            database=settings.db_name,
-        )
         self.engine = create_engine(
-            url,
-            connect_args={"connect_timeout": settings.db_connect_timeout},
+            application_database_url(settings),
+            isolation_level="READ COMMITTED",
+            connect_args={
+                "connect_timeout": settings.db_connect_timeout,
+                "options": "-c search_path=public -c timezone=UTC",
+            },
             pool_size=5,
             max_overflow=5,
             pool_timeout=settings.db_connect_timeout,

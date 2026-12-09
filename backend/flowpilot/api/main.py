@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException
 
 from flowpilot.api.health import router
 from flowpilot.api.logging import log_event, logger
+from flowpilot.api.monitoring import router as monitoring_router
 from flowpilot.orchestration.temporal import TemporalConnection
 from flowpilot.persistence.database import Database
 from flowpilot.settings import Settings, load_settings
@@ -65,6 +66,7 @@ def create_app(
     app = FastAPI(title=config.app_name, version=config.app_version, lifespan=lifespan)
     app.state.settings = config
     app.include_router(router)
+    app.include_router(monitoring_router)
 
     @app.middleware("http")
     async def sanitize_unhandled_errors(

@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     db_password: SecretStr = Field(default=SecretStr("local-app-only"), repr=False)
     db_connect_timeout: int = Field(default=3, ge=2, le=60)
     db_health_timeout: Timeout = 2.0
+    intake_body_timeout: Timeout = 5.0
+    intake_lock_timeout_ms: int = Field(default=1000, ge=1, le=60000)
+    intake_statement_timeout_ms: int = Field(default=3000, ge=1, le=60000)
 
     temporal_address: NonEmpty = "127.0.0.1:7233"
     temporal_namespace: NonEmpty = "default"
