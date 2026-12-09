@@ -48,11 +48,15 @@ From the repository root in PowerShell, with the existing `.venv`:
 .\.venv\Scripts\python.exe -I -B -m uvicorn flowpilot.api.main:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Run the offline suite with or without Compose. Start the [local infrastructure](../infra/README.md) before running the live suites.
+Stop the API with Ctrl+C in its PowerShell window. Start and stop Compose separately using the [infrastructure instructions](../infra/README.md).
+
+Use the [Windows CPython 3.11 x64 lockfile](../requirements-dev-win-py311.lock) for the hash-checked install and editable setup. This lock has been verified on Windows. Linux CI will need its own dependency verification.
+
+The default Pytest run selects `backend/tests`, isolates `FLOWPILOT_*` environment variables, and uses in-process test doubles and the SDK Activity test environment. The live suites must be selected explicitly and require the local Compose services. Workflow tests use unique queues and IDs, print history evidence, and replay the recorded histories.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m pytest -q backend/integration infra/tests
+.\.venv\Scripts\python.exe -I -B -m pytest -q -p no:cacheprovider -W error
+.\.venv\Scripts\python.exe -I -B -m pytest -q -s -p no:cacheprovider -W error backend/integration infra/tests
 .\.venv\Scripts\ruff.exe check backend infra/tests
 .\.venv\Scripts\ruff.exe format --check backend infra/tests
 .\.venv\Scripts\python.exe -m pip check
@@ -90,9 +94,12 @@ Add `--fail-first-attempt` to the start command to exercise the retry. For a tim
 
 Open [Temporal Web UI](http://127.0.0.1:8233), select the configured namespace (`default` locally), and search for the full Workflow ID. In the execution history, check the Activity's attempt and last failure, **Timer Started**, **Workflow Execution Signaled**, **Timer Canceled** or **Timer Fired**, and **Workflow Execution Completed**.
 
-```powershell
-.\.venv\Scripts\python.exe -I -B -m pytest -q
-.\.venv\Scripts\python.exe -I -B -m pytest -q -s backend/integration infra/tests
-```
+## Failure and recovery
 
-Offline tests use the SDK Activity test environment, which runs in-process. Live tests use unique queues on the existing local Temporal service and print Workflow IDs and history evidence.
+Liveness can remain HTTP 200 while PostgreSQL or Temporal is unavailable. Readiness reports each dependency and returns HTTP 503 when either fails its check. PostgreSQL also backs Temporal, so a PostgreSQL outage can eventually affect both. Readiness checks the namespace through the Temporal API. A stopped Worker can leave the API ready while Temporal queues work for a replacement Worker on the same task queue. A Worker restart does not extend an existing durable timer.
+
+To repeat the local outage check, leave the API running. In another PowerShell window, set `$env:COMPOSE_DISABLE_ENV_FILE = '1'`, then use `docker compose -f infra/compose.yaml stop postgres` and `docker compose -f infra/compose.yaml start postgres`. Repeat with `temporal` in place of `postgres`, allowing readiness to return to 200 between outages. Check `http://127.0.0.1:8000/health/live` and `/health/ready` before, during, and after each outage.
+
+This foundation is for local development. The [infrastructure instructions](../infra/README.md) describe Temporal's lack of authentication and TLS, the loopback port mappings, and Docker Engine's port-isolation caveat. The PostgreSQL transport and Windows signal-delivery limits above still apply.
+
+Before starting Phase 5, use the verified Windows environment and confirm the offline suite, Compose health, live suite, and replay pass. Keep the application database separate from Temporal storage. The next implementation step is to define the application schema and migration boundary for incident intake, deduplication, and durable Workflow start requests.
