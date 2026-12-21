@@ -27,7 +27,7 @@ from flowpilot.persistence.models import (
     OutboxMessage,
 )
 
-REVISION = "0001_intake_foundation"
+REVISION = "0002_outbox_relay_persistence"
 
 
 def test_migration_round_trip_and_metadata(disposable_schema, run_migration):

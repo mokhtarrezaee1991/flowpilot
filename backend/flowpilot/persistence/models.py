@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     Computed,
     DateTime,
@@ -87,10 +88,39 @@ class OutboxMessage(Base):
     __table_args__ = (
         UniqueConstraint("incident_id", "message_type", name="uq_outbox_messages_incident_type"),
         CheckConstraint("message_type = 'START_INCIDENT_WORKFLOW'", name="message_type"),
-        CheckConstraint("state IN ('PENDING', 'DELIVERED', 'FAILED')", name="state"),
+        CheckConstraint("state IN ('PENDING', 'DELIVERED', 'FAILED', 'UNRESOLVED')", name="state"),
         CheckConstraint("attempt_count >= 0", name="attempt_count"),
         CheckConstraint("(state = 'DELIVERED') = (delivered_at IS NOT NULL)", name="delivered_at"),
-        CheckConstraint("state <> 'FAILED' OR last_error_code IS NOT NULL", name="failure_reason"),
+        CheckConstraint(
+            "state NOT IN ('FAILED', 'UNRESOLVED') OR (last_error_code IS NOT NULL AND"
+            " last_error_code ~ '[^[:space:]]')",
+            name="failure_reason",
+        ),
+        CheckConstraint(
+            "claim_generation >= 0 AND attempt_count <= claim_generation",
+            name="claim_generation",
+        ),
+        CheckConstraint(
+            "(claim_generation = 0) = (reconcile_by IS NULL) AND (reconcile_by IS NULL OR"
+            " reconcile_by >= created_at)",
+            name="reconcile_by",
+        ),
+        CheckConstraint(
+            "lease_expires_at IS NULL OR (state = 'PENDING' AND claim_generation > 0 AND"
+            " reconcile_by IS NOT NULL AND lease_expires_at <= reconcile_by AND"
+            " available_at = lease_expires_at)",
+            name="lease",
+        ),
+        CheckConstraint(
+            "(NOT start_authorized OR reconcile_by IS NOT NULL) AND (state <>"
+            " 'UNRESOLVED' OR start_authorized)",
+            name="authorization",
+        ),
+        CheckConstraint(
+            "(temporal_run_id IS NULL OR (start_authorized AND state <> 'FAILED')) AND"
+            " (state <> 'DELIVERED' OR temporal_run_id IS NOT NULL)",
+            name="run_identity",
+        ),
         Index(
             "ix_outbox_messages_pending",
             "available_at",
@@ -110,6 +140,11 @@ class OutboxMessage(Base):
     )
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error_code: Mapped[str | None] = mapped_column(String(64))
+    claim_generation: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reconcile_by: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    start_authorized: Mapped[bool] = mapped_column(server_default=text("false"))
+    temporal_run_id: Mapped[UUID | None] = mapped_column()
 
     incident: Mapped[Incident] = relationship()
 
@@ -118,13 +153,16 @@ class BusinessAuditEvent(Base):
     __tablename__ = "business_audit_events"
     __table_args__ = (
         CheckConstraint(
-            "(event_type IN ('INTAKE_ACCEPTED', 'INTAKE_CONFLICT') AND incident_id IS NOT NULL)"
-            " OR (event_type = 'INTAKE_REJECTED' AND incident_id IS NULL)",
+            "(event_type IN ('INTAKE_ACCEPTED', 'INTAKE_CONFLICT', 'OUTBOX_DELIVERED',"
+            " 'OUTBOX_FAILED', 'OUTBOX_UNRESOLVED') AND incident_id IS NOT NULL) OR"
+            " (event_type = 'INTAKE_REJECTED' AND incident_id IS NULL)",
             name="event_type_link",
         ),
         CheckConstraint(
-            "event_type = 'INTAKE_ACCEPTED'"
-            " OR (reason_code IS NOT NULL AND btrim(reason_code) <> '')",
+            "(CASE WHEN event_type IN ('OUTBOX_FAILED', 'OUTBOX_UNRESOLVED')"
+            " THEN reason_code IS NOT NULL AND reason_code ~ '[^[:space:]]'"
+            " ELSE event_type IN ('INTAKE_ACCEPTED', 'OUTBOX_DELIVERED')"
+            " OR (reason_code IS NOT NULL AND btrim(reason_code) <> '') END)",
             name="reason",
         ),
         CheckConstraint("jsonb_typeof(details) = 'object'", name="details_object"),

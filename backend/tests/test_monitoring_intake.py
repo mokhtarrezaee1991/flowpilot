@@ -230,8 +230,11 @@ def test_service_flushes_new_incident_outbox_and_audit_before_commit():
     assert accept_event(
         session, MonitoringEventRequest.model_validate(EVENT), Settings()
     ) == IntakeResult("accepted", ID, WORKFLOW_ID)
-    incident, outbox, audit = session.add_all.call_args.args[0]
+    incident, audit = session.add_all.call_args.args[0]
     assert isinstance(incident, Incident) and incident.monitoring_event_id == uuid_for_event
-    assert isinstance(outbox, OutboxMessage) and outbox.incident is incident
+    statement = session.execute.call_args.args[0]
+    assert statement.table is OutboxMessage.__table__
+    assert statement.compile().params["incident_id"] == ID
+    assert "RETURNING" not in str(statement.compile())
     assert isinstance(audit, BusinessAuditEvent) and audit.incident is incident
     session.begin.return_value.__exit__.assert_called_once_with(None, None, None)

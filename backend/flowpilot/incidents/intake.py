@@ -83,11 +83,14 @@ def accept_event(
             session.add_all(
                 [
                     incident,
-                    OutboxMessage(incident=incident),
                     BusinessAuditEvent(incident=incident, event_type="INTAKE_ACCEPTED"),
                 ]
             )
             session.flush()
+            # Intake also runs against revision 0001 until the relay migration is applied.
+            session.execute(
+                insert(OutboxMessage.__table__).inline().values(incident_id=incident.id)
+            )
             return IntakeResult("accepted", incident.id, incident.workflow_id)
 
         # READ COMMITTED gives this statement a fresh snapshot after the unique insert waits.

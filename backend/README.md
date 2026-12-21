@@ -179,3 +179,16 @@ The current endpoint is a localhost simulation. Source registration validates th
 - Set an automatic retry horizon that stays within the configured Temporal history retention. Define terminal failure, alerting, and manual reconciliation when the retry horizon expires or the start outcome remains ambiguous.
 
 These are relay design decisions. This phase keeps the applied schema unchanged.
+
+### Outbox persistence migration
+
+Quiesce application writers and drain their transactions before upgrading or downgrading
+revision `0002_outbox_relay_persistence`. Keep any relay or manual writer idle until the
+migration finishes. PostgreSQL takes exclusive locks on the audit table and then the outbox
+table, matching intake's write order. The transaction-local lock timeout is two seconds per
+lock acquisition. If it expires, the revision and schema changes roll back. Clear the
+blocker before retrying. The locks also block readers while held.
+
+Upgrade preserves pristine pending rows and refuses historically attempted or terminal
+legacy rows. Downgrade refuses to discard relay metadata, terminal outcomes, or relay
+audit records. Run one migration process at a time.

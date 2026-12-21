@@ -14,7 +14,7 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from flowpilot.persistence.database import application_database_url
 from flowpilot.settings import Settings
 
-REVISION = "0001_intake_foundation"
+REVISION = "0002_outbox_relay_persistence"
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 
 
