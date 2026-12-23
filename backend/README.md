@@ -8,6 +8,8 @@ The API is a FastAPI application factory. It loads settings and registers routes
 | `flowpilot.api` | Application factory, dependency injection, health routes, sanitized errors and structured JSON log events |
 | `flowpilot.persistence.database` | SQLAlchemy engine, Psycopg driver, session factory and read-only probe |
 | `flowpilot.orchestration.temporal` | Lazy Temporal SDK client and namespace verification |
+| `flowpilot.orchestration.incident_workflow` | Replay-safe incident start contract and Workflow shell |
+| `flowpilot.orchestration.incident_temporal` | Bounded start, candidate lookup, and original-history verification |
 
 ## Configuration
 
@@ -67,7 +69,7 @@ The default Pytest run selects `backend/tests`, isolates `FLOWPILOT_*` environme
 
 ## Temporal Worker and demonstration
 
-The Worker is a separate process. It validates the Temporal namespace and polls the configured `FLOWPILOT_TEMPORAL_TASK_QUEUE`. It registers only the foundation demonstration Workflow and its preparation Activity. Ctrl+C drains the Worker through the SDK shutdown context, with a ten-second grace period before in-flight Activities are asked to cancel.
+The Worker is a separate process. It validates the Temporal namespace and polls the configured `FLOWPILOT_TEMPORAL_TASK_QUEUE`. It registers the demonstration Workflow and its preparation Activity, plus `FlowPilotIncidentWorkflowV1`. Ctrl+C drains the Worker through the SDK shutdown context, with a ten-second grace period before in-flight Activities are asked to cancel.
 
 On Windows, run the Worker in the foreground of an interactive PowerShell window. Press Ctrl+C in that window and wait for `temporal_worker_stopped`. A Windows console control event was verified to start graceful shutdown and exit with code 0. A terminal may forward Ctrl+C as input, and a child process can inherit a setting that ignores Ctrl+C. If the shutdown event does not appear, check how the Worker was launched and use a foreground console that delivers the interrupt. [Windows console signal handling](https://learn.microsoft.com/en-us/windows/console/ctrl-c-and-ctrl-break-signals)
 
@@ -171,14 +173,54 @@ The current endpoint is a localhost simulation. Source registration validates th
 .\.venv\Scripts\python.exe -I -B -m pytest -q backend/integration/test_monitoring_intake_postgres.py
 ```
 
-### Phase 5.3 relay decisions
+### Incident Workflow foundation
 
-- Choose how relay instances claim rows concurrently, and define claim expiration and fencing so an expired owner cannot update a newer claim.
-- Keep the persisted incident Workflow ID stable across attempts. Select Temporal's open-execution conflict policy and closed-execution ID reuse policy explicitly.
-- Define how to reconcile a lost or ambiguous start response against the expected Workflow. Decide whether the relay needs to persist the Temporal run ID as evidence.
-- Set an automatic retry horizon that stays within the configured Temporal history retention. Define terminal failure, alerting, and manual reconciliation when the retry horizon expires or the start outcome remains ambiguous.
+`FlowPilotIncidentWorkflowV1` accepts `IncidentWorkflowInputV1` with canonical UUID strings
+for the incident and outbox message. The shell waits for the `complete_shell` signal and
+returns the input. It has no Activities, business updates, or Continue-As-New. Its signal
+exists for isolated foundation tests, and an unsignaled shell waits indefinitely.
 
-These are relay design decisions. This phase keeps the applied schema unchanged.
+`IncidentTemporalAdapter` uses a connected client in the expected namespace. Starts use
+`flowpilot-incident-<incident_id>`, `REJECT_DUPLICATE` for closed executions, `FAIL` for
+running conflicts, and a one-attempt Workflow retry policy. Start, describe, and history
+reads have five-second RPC and caller deadlines. A transport failure or timeout after
+submission can leave the outcome unknown.
+
+The adapter exposes start, candidate lookup, and verification separately. It reads event
+1 for the exact run in the configured namespace and checks the Workflow ID and type,
+original and first run IDs, and both IDs decoded from the recorded start input. Memo aids
+inspection. When a duplicate response supplies a canonical run ID, the adapter returns
+it as a candidate. If the current and first run IDs are both supplied they must match.
+Malformed or conflicting IDs yield an uncertain duplicate with no candidate. A response
+without IDs still establishes that Temporal rejected a duplicate. Preserve that positive
+observation even when no run can be pinned. Persist a usable candidate before further
+remote verification. Pass it as `known_run_id` on a subsequent lookup.
+Lookup failure preserves that candidate, and `NOT_FOUND` with a known candidate means
+missing evidence. A different observed run cannot replace the known candidate.
+A duplicate response or a positive lookup still requires history verification.
+Missing or unreadable history, unavailability, and inconsistent run evidence cannot
+confirm delivery. Even a describe `NOT_FOUND` requires the caller to establish retention,
+deployment identity, and eligibility before considering another start.
+
+With local Temporal running, use these PowerShell commands from the repository root.
+The integration command starts its own Workers on isolated queues, creates fresh synthetic
+IDs, and prints the run IDs and recorded event numbers for replay and Worker replacement.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B -m pytest -q backend/tests/test_incident_temporal.py
+.\.venv\Scripts\python.exe -I -B -m pytest -q -s backend/integration/test_incident_workflow.py
+```
+
+In the Temporal UI, open a printed Workflow ID in the local `default` namespace. Inspect the
+start input, completion signal, and terminal event. The replacement test gracefully stops
+the first Worker, sends a signal while no Worker is polling, and starts a second Worker
+instance in the same pytest process. Both instances can have the same Worker identity.
+Future integration scenarios include a graceful operating-system process restart with a
+new process ID and abrupt crash recovery with the first process terminated before cleanup.
+
+The Worker only registers the shell. Intake still records the start intent in PostgreSQL.
+The future relay owns authorization, candidate persistence, fencing, and delivery audit.
+These tests need no application migration and do not dispatch the existing pending incident.
 
 ### Outbox persistence migration
 

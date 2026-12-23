@@ -12,6 +12,7 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from flowpilot.orchestration.demo import DemoWorkflow, prepare_demo
+from flowpilot.orchestration.incident_workflow import FlowPilotIncidentWorkflowV1
 from flowpilot.orchestration.temporal import TemporalConnection
 from flowpilot.settings import Settings, load_settings
 
@@ -22,7 +23,7 @@ def build_worker(client: Client, settings: Settings) -> Worker:
     return Worker(
         client,
         task_queue=settings.temporal_task_queue,
-        workflows=[DemoWorkflow],
+        workflows=[DemoWorkflow, FlowPilotIncidentWorkflowV1],
         activities=[prepare_demo],
         graceful_shutdown_timeout=timedelta(seconds=10),
     )

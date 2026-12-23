@@ -12,6 +12,7 @@ from temporalio.testing import ActivityEnvironment
 from flowpilot.orchestration import worker
 from flowpilot.orchestration.demo import DemoInput, DemoWorkflow, prepare_demo
 from flowpilot.orchestration.demo_client import parser
+from flowpilot.orchestration.incident_workflow import FlowPilotIncidentWorkflowV1
 from flowpilot.settings import Settings
 
 
@@ -48,7 +49,7 @@ def test_worker_uses_environment_queue_and_explicit_registration(monkeypatch):
     constructor.assert_called_once_with(
         client,
         task_queue="test-foundation-queue",
-        workflows=[DemoWorkflow],
+        workflows=[DemoWorkflow, FlowPilotIncidentWorkflowV1],
         activities=[prepare_demo],
         graceful_shutdown_timeout=timedelta(seconds=10),
     )
